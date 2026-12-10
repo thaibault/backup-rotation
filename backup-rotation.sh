@@ -23,7 +23,7 @@ br_download() {
         >>> br.download --silent https://domain.tld/path/to/file.ext; echo $?
         6
     '
-    command curl --fail --insecure --location "$@"
+    command curl --fail --location "$@"
     return $?
 }
 
@@ -34,12 +34,14 @@ elif [ -f "/usr/lib/bashlink/module.sh" ]; then
     # shellcheck disable=SC1091
     source "/usr/lib/bashlink/module.sh"
 else
-    declare -g BR_CACHE_PATH=/tmp/backupRotationInstallCache/
-    declare -gr BL_MODULE_REMOTE_MODULE_CACHE_PATH="${BR_CACHE_PATH}bashlink"
-    mkdir --parents "$BL_MODULE_REMOTE_MODULE_CACHE_PATH"
+    # NOTE: This script usually runs as root, so never use a predictable
+    # (world writable) location for code to execute. A fresh private
+    # directory is used and removed after each run.
+    declare -gr BL_MODULE_REMOTE_MODULE_CACHE_PATH="$(
+        mktemp --directory --suffix=-backup-rotation-bashlink
+    )"
     declare -gr BL_MODULE_RETRIEVE_REMOTE_MODULES=true
     if ! (
-        [ -f "${BL_MODULE_REMOTE_MODULE_CACHE_PATH}/module.sh" ] || \
         br.download \
             https://unpkg.com/bashlink/module.sh \
                 >"${BL_MODULE_REMOTE_MODULE_CACHE_PATH}/module.sh" || \
@@ -48,10 +50,7 @@ else
                 >"${BL_MODULE_REMOTE_MODULE_CACHE_PATH}/module.sh"
     ); then
         echo Needed bashlink library could not be retrieved. 1>&2
-        rm \
-            --force \
-            --recursive \
-            "${BL_MODULE_REMOTE_MODULE_CACHE_PATH}/module.sh"
+        rm --force --recursive "$BL_MODULE_REMOTE_MODULE_CACHE_PATH"
         exit 1
     fi
     # shellcheck disable=SC1091
@@ -227,8 +226,12 @@ fi
 if [ "$BR_ENCRYPT_COMMAND" = '' ]; then
     BR_TARGET_FILE_EXTENSION="$BR_TARGET_FILE_BASE_EXTENSION"
 fi
+# NOTE: The copy is only removed after a successful archive creation and the
+# command fails if any step fails. It runs in the current shell, so it must not
+# change the working directory.
+declare -g BR_DEFAULT_COMMAND="rsync $BR_COMMAND_DEFAULT_ARGUMENTS "'"$source_path" "$target_file_basepath" && tar --create --gzip --directory "$(dirname "$target_file_basepath")" --file "${target_file_basepath}${BR_TARGET_FILE_BASE_EXTENSION}" "$(basename "$target_file_basepath")" && rm --recursive "$target_file_basepath"'
 if [ "$BR_COMMAND" = '' ]; then
-    BR_COMMAND="rsync $BR_COMMAND_DEFAULT_ARGUMENTS "'"$source_path" "$target_file_basepath" && pushd "$(dirname "$target_file_basepath")" &>/dev/null && tar --create --gzip --file "${target_file_basepath}${BR_TARGET_FILE_BASE_EXTENSION}" "$(basename "$target_file_basepath")"; popd &>/dev/null && rm --recursive "$target_file_basepath"'
+    BR_COMMAND="$BR_DEFAULT_COMMAND"
 fi
 ## endregion
 BL_MODULE_FUNCTION_SCOPE_REWRITES+=('^backupRotation([._][a-zA-Z_-]+)?$/br\1/')
@@ -392,6 +395,39 @@ br_run_backup() {
         >>> BR_COMMAND="echo output; false"
         >>> br.run-backup source target target/daily/day; echo $?
         1
+
+        The default command archives the copied source and removes the copy
+        afterwards:
+
+        >>> cd "$(br_bl_doctest_mktemp --directory)"
+        >>> rsync() { cp -R "${@: -2:1}" "${@: -1}"; }
+        >>> mkdir source
+        >>> touch source/file
+        >>> BR_COMMAND="$BR_DEFAULT_COMMAND"
+        >>> br.run-backup "${PWD}/source" "${PWD}/target" "${PWD}/target/daily/day"; echo $?
+        >>> br_doctest_list target
+        >>> tar --list --file target/daily/day.tar.gz | sort
+        0
+        target
+        target/daily
+        target/daily/day.tar.gz
+        day/
+        day/file
+
+        A failing archive creation fails the backup and keeps the copy:
+
+        >>> cd "$(br_bl_doctest_mktemp --directory)"
+        >>> rsync() { cp -R "${@: -2:1}" "${@: -1}"; }
+        >>> tar() { return 2; }
+        >>> mkdir source
+        >>> BR_COMMAND="$BR_DEFAULT_COMMAND"
+        >>> br.run-backup "${PWD}/source" "${PWD}/target" "${PWD}/target/daily/day"; echo $?
+        >>> br_doctest_list target
+        >>> unset -f rsync tar
+        2
+        target
+        target/daily
+        target/daily/day
     '
     local -r source_path="$1"
     local -r target_path="$2"
@@ -740,11 +776,15 @@ br_main() {
         >>> BR_SOURCE_TARGET_MAPPINGS=(["${PWD}/source"]="${PWD}/target a@b.tld")
         >>> BR_SENDER_E_MAIL_ADDRESS=sender@b.tld
         >>> BR_ENCRYPT_COMMAND=false
+        >>> mkdir --parents target/daily
+        >>> touch --date="-15 days" target/daily/outdated.tar.gz
         >>> br.main
         >>> grep "^Subject:" msmtp.log
         >>> grep --count "should be backed up but has failed." msmtp.log
+        >>> [ -f target/daily/outdated.tar.gz ] && echo outdated backup kept
         Subject: Backup has failed
         1
+        outdated backup kept
 
         A post run command is only executed after a successful backup and its
         result is reported:
@@ -789,12 +829,13 @@ br_main() {
         br.link-backup "$target_path" "$month_day_number" "$week_day_number"
         local successful=false
         # NOTE: Outdated backups are only removed after a successful backup
-        # run.
-        if br.run-backup "$source_path" "$target_path" "$target_file_basepath"
+        # run including its encryption.
+        if \
+            br.run-backup \
+                "$source_path" "$target_path" "$target_file_basepath" && \
+            br.encrypt-backup "$target_file_basepath"
         then
-            if br.encrypt-backup "$target_file_basepath"; then
-                successful=true
-            fi
+            successful=true
             br.clean-outdated-backups "$target_path"
         fi
         local post_run_successful=''

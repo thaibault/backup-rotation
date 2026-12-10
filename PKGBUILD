@@ -17,8 +17,8 @@ pkgdesc='This script allows you to create a local or remote backup rotation for 
 arch=(any)
 url=https://tsickert.com/backup-rotation
 license=(CC-BY-4.0)
-devdepends=(bashlink shellcheck)
-depends=(bash rsync findutils tar)
+devdepends=(shellcheck)
+depends=(bash bashlink rsync findutils tar)
 optdepends=(
     'coreutils: for well formatted reportings about successful backup creations.'
     'curl: needed to send monitoring informations with advanced meta data.'
