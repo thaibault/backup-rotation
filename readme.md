@@ -180,15 +180,19 @@ BR_NUMBER_OF_MONTHLY_RETENTION_DAYS=365
 ```
 
 Outdated backups are only removed after a successful run, so a failing
-source never loses its last backups.
+source never loses its last backups. A failing removal is reported as a
+failed backup but never stops backing up the remaining sources.
 <!--deDE:
     Veraltete Sicherungen werden nur nach einem erfolgreichen Lauf entfernt,
-    sodass eine fehlerhafte Quelle nie ihre letzten Sicherungen verliert.
+    sodass eine fehlerhafte Quelle nie ihre letzten Sicherungen verliert. Ein
+    fehlgeschlagenes Entfernen wird als fehlgeschlagene Sicherung gemeldet,
+    hält aber nie die Sicherung der übrigen Quellen auf.
 -->
 <!--frFR:
     Les sauvegardes obsolètes ne sont supprimées qu'après une exécution
     réussie, de sorte qu'une source en échec ne perd jamais ses dernières
-    sauvegardes.
+    sauvegardes. Une suppression en échec est signalée comme une sauvegarde
+    en échec, mais n'empêche jamais la sauvegarde des autres sources.
 -->
 
 <!--|deDE:Verschlüsselung-->

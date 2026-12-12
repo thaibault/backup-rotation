@@ -205,7 +205,10 @@ if [ -s /etc/backupRotationPassword ]; then
     # cat /etc/backupRotationPassword | gpg --batch --decrypt --no-symkey-cache --output "${target_file_basepath}${BR_TARGET_FILE_BASE_EXTENSION}" --passphrase-fd 0 --pinentry-mode loopback "${target_file_basepath}${BR_TARGET_FILE_EXTENSION}"
     # or interactively:
     # gpg --decrypt --no-symkey-cache --output "${target_file_basepath}${BR_TARGET_FILE_BASE_EXTENSION}" "${target_file_basepath}${BR_TARGET_FILE_EXTENSION}"
-    BR_ENCRYPT_COMMAND='rm "${target_file_basepath}${BR_TARGET_FILE_EXTENSION}" &>/dev/null; cat /etc/backupRotationPassword | gpg --batch --no-symkey-cache --output "${target_file_basepath}${BR_TARGET_FILE_EXTENSION}" --passphrase-fd 0 --pinentry-mode loopback --symmetric "${target_file_basepath}${BR_TARGET_FILE_BASE_EXTENSION}" && rm "${target_file_basepath}${BR_TARGET_FILE_BASE_EXTENSION}"'
+    # NOTE: Encrypts into a temporary file first, so an existing encrypted
+    # backup (of an earlier run on the same day) is only replaced after a
+    # successful encryption.
+    BR_ENCRYPT_COMMAND='rm --force "${target_file_basepath}${BR_TARGET_FILE_EXTENSION}.tmp"; cat /etc/backupRotationPassword | gpg --batch --no-symkey-cache --output "${target_file_basepath}${BR_TARGET_FILE_EXTENSION}.tmp" --passphrase-fd 0 --pinentry-mode loopback --symmetric "${target_file_basepath}${BR_TARGET_FILE_BASE_EXTENSION}" && mv --force "${target_file_basepath}${BR_TARGET_FILE_EXTENSION}.tmp" "${target_file_basepath}${BR_TARGET_FILE_EXTENSION}" && rm "${target_file_basepath}${BR_TARGET_FILE_BASE_EXTENSION}"'
 fi
 
 declare -g BR_POST_RUN_COMMAND=''
@@ -474,7 +477,12 @@ alias br.clean-outdated-backups=br_clean_outdated_backups
 br_clean_outdated_backups() {
     local -r __documentation__='
         Removes daily, weekly and monthly backups in given target path which
-        are older than their configured retention days and lists them.
+        are older than their configured retention days and lists them. Only
+        entries directly inside the period directories are considered, so
+        nested entries are removed with their outdated backup and never on
+        their own. Given backup file path (without extension) is never
+        removed, even if its modification time is old (e.g. copied via
+        rsync). Returns 1 if a removal failed, the others are removed anyway.
 
         >>> cd "$(br_bl_doctest_mktemp --directory)"
         >>> mkdir --parents target/daily target/weekly target/monthly
@@ -493,12 +501,51 @@ br_clean_outdated_backups() {
         target/monthly
         target/weekly
 
+        Outdated directories are removed as a whole, old entries in current
+        backups and the given backup are kept:
+
+        >>> cd "$(br_bl_doctest_mktemp --directory)"
+        >>> mkdir --parents target/daily/stale/nested target/daily/current
+        >>> touch --date="-20 days" target/daily/stale/nested/file
+        >>> touch --date="-20 days" target/daily/stale/nested
+        >>> touch --date="-20 days" target/daily/stale
+        >>> touch --date="-20 days" target/daily/current/old-file
+        >>> mkdir target/daily/day
+        >>> touch --date="-20 days" target/daily/day
+        >>> br.clean-outdated-backups "${PWD}/target" "${PWD}/target/daily/day" | \
+        >>>     sed "s:${PWD}/::"
+        >>> br_doctest_list target
+        target/daily/stale
+        target
+        target/daily
+        target/daily/current
+        target/daily/current/old-file
+        target/daily/day
+
+        A failing removal is reported, the remaining ones are done anyway:
+
+        >>> cd "$(br_bl_doctest_mktemp --directory)"
+        >>> mkdir --parents target/daily target/weekly
+        >>> touch --date="-15 days" target/daily/outdated.tar.gz
+        >>> touch --date="-57 days" target/weekly/outdated.tar.gz
+        >>> chmod a-w target/daily
+        >>> br.clean-outdated-backups "${PWD}/target" &>/dev/null; echo $?
+        >>> chmod u+w target/daily
+        >>> br_doctest_list target
+        1
+        target
+        target/daily
+        target/daily/outdated.tar.gz
+        target/weekly
+
         Missing directories are skipped:
 
         >>> br.clean-outdated-backups /not/existing; echo $?
         0
     '
     local -r target_path="$1"
+    local -r kept_file_basepath="${2:-}"
+    local -i result=0
     local period
     for period in daily weekly monthly; do
         local path_name="BR_${period^^}_TARGET_PATH"
@@ -506,14 +553,36 @@ br_clean_outdated_backups() {
         local path="${target_path}/${!path_name}"
         if [ -d "$path" ]; then
             bl.logging.info "Clearing old ${period} backups in \"${path}\":"
-            find "$path" -mtime +"${!retention_days_name}"
-            # shellcheck disable=SC2086
-            find \
-                "$path" \
-                -mtime +"${!retention_days_name}" \
-                -exec $BR_CLEANUP_COMMAND {} \;
+            local file_path
+            while IFS= read -r -d '' file_path; do
+                if [[
+                    "$kept_file_basepath" != '' && (
+                        "$file_path" == "$kept_file_basepath" ||
+                        "$file_path" == "${kept_file_basepath}${BR_TARGET_FILE_BASE_EXTENSION}" ||
+                        "$file_path" == "${kept_file_basepath}${BR_TARGET_FILE_EXTENSION}"
+                    )
+                ]]; then
+                    continue
+                fi
+                echo "$file_path"
+                # shellcheck disable=SC2086
+                if ! $BR_CLEANUP_COMMAND "$file_path"; then
+                    bl.logging.warn \
+                        "Removing outdated backup \"${file_path}\" failed."
+                    result=1
+                fi
+            done < <(
+                find \
+                    "${path%/}" \
+                    -mindepth 1 \
+                    -maxdepth 1 \
+                    -mtime +"${!retention_days_name}" \
+                    -print0 | \
+                        sort --zero-terminated
+            )
         fi
     done
+    return $result
 }
 alias br.get-message=br_get_message
 br_get_message() {
@@ -535,11 +604,16 @@ br_get_message() {
         >>> br.get-message /source /backup/daily/day true false
         +bl.doctest.contains
         \n\nPost run command was not successful!\n\n
+
+        >>> br.get-message /source /backup/daily/day true "" false
+        +bl.doctest.contains
+        \n\nRemoving outdated backups was not successful!\n\n
     '
     local -r source_path="$1"
     local -r target_file_basepath="$2"
     local -r successful="$3"
     local -r post_run_successful="${4:-}"
+    local -r cleanup_successful="${5:-}"
     local message="Source files in \"${source_path}\" from node \"${BR_NAME}\" "
     if $successful; then
         message+="successfully backed up to \"${target_file_basepath}${BR_TARGET_FILE_EXTENSION}\"."
@@ -550,6 +624,9 @@ br_get_message() {
         message+='\n\nPost run command was successful.'
     elif [[ "$post_run_successful" == false ]]; then
         message+='\n\nPost run command was not successful!'
+    fi
+    if [[ "$cleanup_successful" == false ]]; then
+        message+='\n\nRemoving outdated backups was not successful!'
     fi
     message+='\n\nCurrent Backup structure:\n'
     echo "$message"
@@ -614,7 +691,7 @@ $(
     </p>
     <p><pre>$(
         du --human-readable --summarize "$target_path" && \
-        df ./ --human-readable
+        df --human-readable "$target_path"
     )</pre></p>
 </body>
 </html>
@@ -786,6 +863,48 @@ br_main() {
         1
         outdated backup kept
 
+        A failing backup on a weekly backup day leaves no dangling link:
+
+        >>> cd "$(br_bl_doctest_mktemp --directory)"
+        >>> BR_SOURCE_TARGET_MAPPINGS=(["${PWD}/source"]="${PWD}/target")
+        >>> BR_WEEK_DAY_NUMBER="$(date +'%u')"
+        >>> BR_COMMAND=false
+        >>> br.main
+        >>> [ -e target/daily/day.tar.gz ] || [ -L target/daily/day.tar.gz ] || \
+        >>>     echo no link
+        no link
+
+        A failing cleanup is reported and neither it nor outdated directories
+        or failing notifications stop the remaining sources:
+
+        >>> cd "$(br_bl_doctest_mktemp --directory)"
+        >>> br_doctest_mock_commands
+        >>> printf "#!/usr/bin/env bash\nexit 7\n" >mock/curl
+        >>> BR_SOURCE_TARGET_MAPPINGS=(
+        >>>     ["${PWD}/source1"]="${PWD}/target1 a@b.tld"
+        >>>     ["${PWD}/source2"]="${PWD}/target2 a@b.tld"
+        >>> )
+        >>> BR_SENDER_E_MAIL_ADDRESS=sender@b.tld
+        >>> BR_MONITORING_URL=https://monitoring.tld
+        >>> mkdir --parents target1/daily/stale/nested target2/daily/locked
+        >>> touch --date="-15 days" target1/daily/stale/nested/file
+        >>> touch --date="-15 days" target1/daily/stale/nested
+        >>> touch --date="-15 days" target1/daily/stale
+        >>> touch target2/daily/locked/file
+        >>> chmod a-w target2/daily/locked
+        >>> touch --date="-15 days" target2/daily/locked
+        >>> br.main &>/dev/null
+        >>> chmod u+w target2/daily/locked
+        >>> grep "^Subject:" msmtp.log | sort
+        >>> grep --count "Removing outdated backups was not successful!" msmtp.log
+        >>> br_doctest_list target1
+        Subject: Backup has failed
+        Subject: Backup was successful
+        1
+        target1
+        target1/daily
+        target1/daily/day.tar.gz
+
         A post run command is only executed after a successful backup and its
         result is reported:
 
@@ -826,17 +945,32 @@ br_main() {
             br.get-target-file-basepath \
                 "$target_path" "$month_day_number" "$week_day_number"
         )"
-        br.link-backup "$target_path" "$month_day_number" "$week_day_number"
         local successful=false
-        # NOTE: Outdated backups are only removed after a successful backup
-        # run including its encryption.
+        local cleanup_successful=''
+        # NOTE: Links and the removal of outdated backups only happen after a
+        # successful backup run including its encryption, so a failed run
+        # leaves no dangling links and keeps the old backups. Neither failing
+        # cleanups nor failing notifications stop backing up the remaining
+        # sources.
         if \
             br.run-backup \
                 "$source_path" "$target_path" "$target_file_basepath" && \
             br.encrypt-backup "$target_file_basepath"
         then
             successful=true
-            br.clean-outdated-backups "$target_path"
+            if ! br.link-backup \
+                "$target_path" "$month_day_number" "$week_day_number"
+            then
+                bl.logging.warn \
+                    "Linking backup \"${target_file_basepath}\" failed."
+            fi
+            if br.clean-outdated-backups \
+                "$target_path" "$target_file_basepath"
+            then
+                cleanup_successful=true
+            else
+                cleanup_successful=false
+            fi
         fi
         local post_run_successful=''
         if $successful && [[ "$BR_POST_RUN_COMMAND" != '' ]]; then
@@ -851,18 +985,26 @@ br_main() {
                 "$source_path" \
                 "$target_file_basepath" \
                 "$successful" \
-                "$post_run_successful"
+                "$post_run_successful" \
+                "$cleanup_successful"
         )"
-        if [[ "$post_run_successful" == false ]]; then
+        if [[
+            "$post_run_successful" == false || "$cleanup_successful" == false
+        ]]; then
             successful=false
         fi
         if bl.logging.is-enabled info; then
             echo -e "$message"
-            tree -h -t "$target_path"
+            if hash tree &>/dev/null; then
+                tree -h -t "$target_path"
+            fi
             du --human-readable --summarize "$target_path"
-            df ./ --human-readable
+            df --human-readable "$target_path"
         fi
-        br.notify "$source_path" "$target_path" "$message" "$successful"
+        if ! br.notify "$source_path" "$target_path" "$message" "$successful"
+        then
+            bl.logging.warn "Notifying about \"${source_path}\" failed."
+        fi
     done
 }
 # endregion
